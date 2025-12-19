@@ -21,15 +21,17 @@ class UnknownDevice(JudiStandardMixin, SerialDevice):
     checker_table = {b: [] for b in _bauds}
 
     @classmethod
-    def register_autodetect_info(cls, profiles):
+    def register_autodetect_info(cls, profiles: dict[str, SerialDevice]):
         for _, p in profiles.items():
-            if hasattr(p, 'autodetect'):
-                info = p.autodetect
-                for baud in info['bauds']:
-                    if 'handshake' in info:
-                        cls.handshake_table[baud][p.profile_name] = info['handshake']
-                    if 'checker' in info:
-                        cls.checker_table[baud].append(info['checker'])
+            if p.autodetect is None:
+                continue
+            
+            info = p.autodetect
+            for baud in info.get('bauds', cls._bauds):
+                if 'handshake' in info:
+                    cls.handshake_table[baud][p.profile_name] = info['handshake']
+                if 'checker' in info:
+                    cls.checker_table[baud].append(info['checker'])
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

@@ -10,6 +10,7 @@ class JudiStandardMixin:
         self.send({'request': 'device_info'})
 
     def handshake_received(self, response):
+        self._handshake_response = response
         if 'product_name' in response:
             self.name = response['product_name']
         if 'serial_number' in response:

@@ -1,9 +1,11 @@
 import json
-from .serial_device_base import SerialDeviceBase
-from time import time
 import logging
+from time import time
+from typing import Any, Callable, NotRequired, TypedDict
+
 from qtstrap import *
 
+from .serial_device_base import SerialDeviceBase
 
 fake_guid = 0
 
@@ -36,10 +38,18 @@ class DeviceContextLogFilter(logging.Filter):
         return True
 
 
+class AutodetectInfo(TypedDict):
+    bauds: NotRequired[list[int]]
+    checker: NotRequired[Callable]
+    handshake: NotRequired[Callable[[Callable], Any]]
+
+
 class SerialDevice(SerialDeviceBase):
     profile_name = ''
 
-    def __init__(self, port=None, baud=9600, device=None):
+    autodetect: AutodetectInfo | None = None
+
+    def __init__(self, port=None, baud=9600, device: 'SerialDevice | None' = None):
         self.port = port
         self.baud = baud
         self.name = ''
@@ -51,6 +61,7 @@ class SerialDevice(SerialDeviceBase):
             self.baud = device.baud
             self.name = device.name
             self.guid = device.guid
+            self._handshake_response = getattr(device, '_handshake_response', None)
 
         self.callbacks = {}
 
