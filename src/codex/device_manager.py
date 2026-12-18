@@ -20,8 +20,9 @@ class DeviceManager(QObject):
     def profile_names():
         return sorted({p.profile_name: p for p in SerialDevice.__subclasses__()})
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, port_filter=None):
         super().__init__(parent=parent)
+        self.port_filter = port_filter
         self.log = logging.getLogger(__name__)
         self.log.info('Initializing DeviceManager...')
 
@@ -101,7 +102,7 @@ class DeviceManager(QObject):
     def scan(self):
         self.sub_manager.check_for_new_subscribers()
 
-        new_ports = [p.device for p in sorted(comports())]
+        new_ports = [p.device for p in sorted(comports()) if self.port_filter is None or self.port_filter(p)]
 
         if self.first_scan:
             self.do_first_scan(new_ports)
