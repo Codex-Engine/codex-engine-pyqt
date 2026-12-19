@@ -109,6 +109,8 @@ class SubscriptionManager(QObject):
         self.check_for_new_subscribers()
 
     def check_for_new_subscribers(self):
+        # FIXME(ari): Removing while iterating skips every other subscriber per pass.
+        # Later scans replay device_added, but not readings emitted in the meantime.
         for new_sub in self.new_subscribers:
             if new_sub not in self.subscribers:
                 self.connect_subscriber(new_sub)

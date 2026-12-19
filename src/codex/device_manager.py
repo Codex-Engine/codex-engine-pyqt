@@ -70,6 +70,8 @@ class DeviceManager(QObject):
     def close(self):
         self.scan_timer.stop()
         self.update_timer.stop()
+        # FIXME(ari): Probes in new_devices also own open ports. Stopping the
+        # update timer leaves them open with no further chance to finish.
         for _, device in self.devices.items():
             device.close()
 
@@ -136,6 +138,8 @@ class DeviceManager(QObject):
                 self.new_devices.remove(device)
 
             elif device.state == DeviceStates.enumeration_succeeded:
+                # FIXME(ari): A valid JUDI product_name with no loaded profile stays
+                # in new_devices, rechecking the same handshake and caching it every tick.
                 if device.name in DeviceManager.profile_names():
                     device.close()
                     new_device = self.profiles()[device.name](device=device)
