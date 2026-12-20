@@ -121,6 +121,9 @@ class DeviceManager(QObject):
         for port in [p for p in self.ports if p not in new_ports]:
             self.log.debug(f'Existing device removed from ({port}), cleaning up...')
 
+            # FIXME(ari): A probe in new_devices can still promote its buffered ID
+            # after unplug. Even a failed reopen emits device_added, and this port's
+            # disappearance won't be seen again on subsequent scans.
             for k in self.devices.keys():
                 if self.devices[k].port == port:
                     self.on_remove_device(self.devices[k].guid)
