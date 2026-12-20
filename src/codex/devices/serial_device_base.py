@@ -151,6 +151,9 @@ class SerialDeviceBase:
                 # feed the data into the filter, one char at a time
                 for c in data:
                     if self.filter.insert_char(c):
+                        # FIXME(ari): If receive raises, we lose the rest of this read
+                        # and skip reset. One bad Alpha number can then make every
+                        # subsequent read retry the same frame at its first character.
                         self.receive(self.filter.buffer)
                         self.filter.reset()
 

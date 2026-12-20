@@ -9,6 +9,8 @@ class NewlineFilter:
 
     def insert_char(self, c):
         self.buffer += c
+        # FIXME(ari): The receive loop only checks this return value. Even after
+        # a newline, completed() is never consulted and the buffer keeps growing.
         return False
 
     def completed(self):
