@@ -1,16 +1,30 @@
-from codex import SerialDevice, UnknownDevice, DeviceStates
-from serial.tools.list_ports import comports
-import time
+from dataclasses import dataclass
 import logging
+from typing import Optional
+
+from serial.tools.list_ports import comports
 from qtstrap import *
+from codex import SerialDevice, UnknownDevice, DeviceStates
 from .bundles import SigBundle, SlotBundle
 from .subscriptions import SubscriptionManager
+
+
+@dataclass(frozen=True)
+class PortRule:
+    behavior: str = 'Automatic'
+    profile: str = ''
+    baud: Optional[int] = None
+
+    def matches(self, device):
+        return (self.behavior == 'Assigned' and device.profile_name == self.profile
+                and (self.baud is None or int(device.baud) == self.baud))
 
 
 class DeviceManager(QObject):
     # forward these method calls, for backwards compatibility
     subscribe = SubscriptionManager.subscribe
     subscribe_to = SubscriptionManager.subscribe_to
+    ports_changed = Signal()
 
     @staticmethod
     def profiles():
@@ -34,6 +48,9 @@ class DeviceManager(QObject):
         self.new_devices = []
         self.first_scan = True
         self.ports = []
+        self.port_info = {}
+        self.rules = {}
+        self.port_errors = {}
 
         self.sub_manager = SubscriptionManager(self)
 
@@ -67,15 +84,68 @@ class DeviceManager(QObject):
         self.ignored_ports = ports
         QSettings().setValue('codex/ignored_ports', ports)
 
+    def set_port_rule(self, port, rule):
+        """Replace both legacy settings for just this port. Apply on the next scan."""
+        if not port or ':' in port or port == 'DummyPort':
+            raise ValueError('Expected a local serial port')
+        assigned = [s for s in self.starting_devices if s.split(':')[1:2] != [port]]
+        ignored = [p for p in self.ignored_ports if p != port]
+        if rule.behavior == 'Assigned':
+            if rule.profile not in self.profiles() or (rule.baud is not None and rule.baud <= 0):
+                raise ValueError('Invalid device profile or baud rate')
+            entry = f'{rule.profile}:{port}'
+            assigned.append(entry if rule.baud is None else f'{entry}:{rule.baud}')
+        elif rule.behavior == 'Ignore':
+            ignored.append(port)
+        elif rule.behavior != 'Automatic':
+            raise ValueError('Unknown port behavior')
+        self.set_starting_devices(assigned)
+        self.set_ignored_ports(ignored)
+
+    def _saved_rules(self):
+        # Explicit startup assignments historically ran before the ignore list.
+        rules = {port: PortRule('Ignore') for port in self.ignored_ports if port}
+        for entry in self.starting_devices:
+            profile, _, tail = entry.partition(':')
+            port, _, baud = tail.partition(':')
+            if not port:
+                continue
+            try:
+                rule = PortRule('Assigned', profile, int(baud) if baud else None)
+            except ValueError:
+                rule = PortRule('Assigned', profile, 0)
+            if port == 'DummyPort':
+                # Multiple simulated instruments can share this name.
+                if self.first_scan:
+                    self._open_profile(port, rule)
+            else:
+                rules[port] = rule
+        return rules
+
+    def port_status(self, port):
+        if port not in self.port_info:
+            return 'Disconnected'
+        for device in self.devices.values():
+            if device.port == port:
+                return 'Connected' if device.active else 'Open failed'
+        for probe in self.new_devices:
+            if probe.port == port:
+                return f'Probing at {probe.baud}'
+        if self.rules.get(port, PortRule()).behavior == 'Ignore':
+            return 'Ignored'
+        return self.port_errors.get(port, 'Not connected')
+
     def close(self):
         self.scan_timer.stop()
         self.update_timer.stop()
-        # FIXME(ari): Probes in new_devices also own open ports. Stopping the
-        # update timer leaves them open with no further chance to finish.
-        for _, device in self.devices.items():
+        for probe in self.new_devices:
+            probe.close()
+        self.new_devices.clear()
+        for device in self.devices.values():
             device.close()
 
     def on_add_device(self, device):
+        self.port_errors.pop(device.port, None)
         self.devices[device.guid] = device
         self.signals.device_added.emit(device)
 
@@ -84,77 +154,84 @@ class DeviceManager(QObject):
         self.devices[guid].close()
         self.devices.pop(guid)
 
-    def do_first_scan(self, new_ports):
-        if self.starting_devices:
-            for string in self.starting_devices:
-                # FIXME(ari): Starting Devices accepts bare names like 'TS-480'.
-                # parts[1] then raises every scan, before normal discovery runs.
-                parts = string.split(':')
-                profile = parts[0]
-                port = parts[1]
-                baud = parts[2] if len(parts) == 3 else None
-                if profile in DeviceManager.profile_names():
-                    if port in new_ports or port == 'DummyPort':
-                        if baud:
-                            self.on_add_device(self.profiles()[profile](port=port, baud=baud))
-                        else:
-                            self.on_add_device(self.profiles()[profile](port=port))
-                        if port != 'DummyPort':
-                            self.ports.append(port)
-            self.first_scan = False
+    def _open_profile(self, port, rule, probe=None):
+        driver = self.profiles().get(rule.profile)
+        if driver is None or driver is UnknownDevice:
+            self.port_errors[port] = f'Unknown profile: {rule.profile}'
+            return
+        if rule.baud is not None and rule.baud <= 0:
+            self.port_errors[port] = 'Invalid baud'
+            return
+        try:
+            if probe is not None:
+                device = driver(device=probe)
+            elif rule.baud is None:
+                device = driver(port=port)
+            else:
+                device = driver(port=port, baud=rule.baud)
+        except Exception:
+            self.log.exception('Could not create %s on %s', rule.profile, port)
+            self.port_errors[port] = 'Open failed'
+            return
+        if device.active:
+            self.on_add_device(device)
+        else:
+            self.port_errors[port] = 'Open failed'
+
+    def _apply_port(self, port):
+        self.port_errors.pop(port, None)
+        for probe in self.new_devices[:]:
+            if probe.port == port:
+                self.new_devices.remove(probe)
+                probe.close()
+
+        rule = self.rules.get(port, PortRule())
+        for device in list(self.devices.values()):
+            if device.port != port:
+                continue
+            if port in self.port_info and device.active and rule.matches(device):
+                return  # Remembering a live device must not interrupt it.
+            self.on_remove_device(device.guid)
+
+        if port not in self.port_info or rule.behavior == 'Ignore':
+            return
+        if rule.behavior == 'Assigned':
+            self._open_profile(port, rule)
+            return
+        try:
+            self.new_devices.append(UnknownDevice(port=port))
+        except Exception:
+            self.log.exception('New device setup failed at (%s)', port)
+            self.port_errors[port] = 'Open failed'
 
     def scan(self):
         self.sub_manager.check_for_new_subscribers()
+        old_info, old_rules = self.port_info, self.rules
+        self.port_info = {p.device: p for p in sorted(comports())
+                          if self.port_filter is None or self.port_filter(p)}
+        self.ports = list(self.port_info)
+        self.rules = self._saved_rules()
+        self.first_scan = False
 
-        new_ports = [p.device for p in sorted(comports()) if self.port_filter is None or self.port_filter(p)]
-
-        if self.first_scan:
-            self.do_first_scan(new_ports)
-
-        for port in [p for p in new_ports if p not in self.ports]:
-            if port not in self.ignored_ports:
-                self.log.debug(f'New device connected at ({port}), enumerating...')
-                try:
-                    device = UnknownDevice(port=port)
-                    self.new_devices.append(device)
-                except:
-                    self.log.error(f'New device setup failed at ({port})!')
-
-        for port in [p for p in self.ports if p not in new_ports]:
-            self.log.debug(f'Existing device removed from ({port}), cleaning up...')
-
-            # FIXME(ari): A probe in new_devices can still promote its buffered ID
-            # after unplug. Even a failed reopen emits device_added, and this port's
-            # disappearance won't be seen again on subsequent scans.
-            for k in self.devices.keys():
-                if self.devices[k].port == port:
-                    self.on_remove_device(self.devices[k].guid)
-                    break
-
-        self.ports = new_ports
+        for port in old_info.keys() - self.port_info.keys():
+            self._apply_port(port)
+        for port in self.ports:
+            if port not in old_info or self.rules.get(port) != old_rules.get(port):
+                self._apply_port(port)
+        # Publish at scan cadence, not on every 1 ms communication tick.
+        self.ports_changed.emit()
 
     def update(self):
-        for device in self.new_devices:
+        for device in self.new_devices[:]:
             device.communicate()
-
+            if device.state == DeviceStates.enumeration_pending:
+                continue
+            self.new_devices.remove(device)
+            device.close()
             if device.state == DeviceStates.enumeration_failed:
-                self.log.debug(f'Enumeration failed on ({device.port})')
-                device.close()
-                self.new_devices.remove(device)
-
-            elif device.state == DeviceStates.enumeration_succeeded:
-                # FIXME(ari): A valid JUDI product_name with no loaded profile stays
-                # in new_devices, rechecking the same handshake and caching it every tick.
-                if device.name in DeviceManager.profile_names():
-                    device.close()
-                    new_device = self.profiles()[device.name](device=device)
-
-                    self.log.debug(f'Enumeration succeeded on ({new_device.port})')
-
-                    self.devices[new_device.guid] = new_device
-                    self.new_devices.remove(device)
-
-                    self.signals.device_added.emit(new_device)
+                self.port_errors[device.port] = 'Unrecognized'
+            else:
+                self._open_profile(device.port, PortRule('Assigned', device.name), probe=device)
 
         for guid in self.devices.keys():
             self.devices[guid].communicate()
