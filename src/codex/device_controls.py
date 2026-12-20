@@ -68,6 +68,8 @@ class DeviceTree(QTreeWidget):
 
     def device_removed(self, guid):
         if guid in self.nodes:
+            # FIXME(ari): takeChild detaches the row, but self.nodes keeps the
+            # item and its device alive for every removed GUID.
             item = self.nodes[guid]
             parent = item.parent()
             index = parent.indexOfChild(item)

@@ -87,6 +87,8 @@ class DeviceManager(QObject):
     def do_first_scan(self, new_ports):
         if self.starting_devices:
             for string in self.starting_devices:
+                # FIXME(ari): Starting Devices accepts bare names like 'TS-480'.
+                # parts[1] then raises every scan, before normal discovery runs.
                 parts = string.split(':')
                 profile = parts[0]
                 port = parts[1]
